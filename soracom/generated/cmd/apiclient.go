@@ -432,8 +432,8 @@ func concatJSONArray(arr1, arr2 string) (string, error) {
 		return arr2, nil
 	}
 
-	a1 := make([]interface{}, 0)
-	a2 := make([]interface{}, 0)
+	a1 := make([]json.RawMessage, 0)
+	a2 := make([]json.RawMessage, 0)
 
 	err := json.Unmarshal([]byte(arr1), &a1)
 	if err != nil {
