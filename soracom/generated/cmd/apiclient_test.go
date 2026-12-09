@@ -1,8 +1,12 @@
 package cmd
 
 import (
+	"bytes"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,6 +131,12 @@ func TestConcatJSONArray(t *testing.T) {
 			Arr2:     "[1]",
 			Expected: "[1]",
 		},
+		{
+			Name:     "numbers in both pages retain their precision",
+			Arr1:     `[{"counter":9007199254740993,"details":{"decimal":1.234567890123456789}}]`,
+			Arr2:     `[{"counter":9223372036854775807}]`,
+			Expected: `[{"counter":9007199254740993,"details":{"decimal":1.234567890123456789}},{"counter":9223372036854775807}]`,
+		},
 	}
 
 	for _, data := range testData {
@@ -139,6 +149,83 @@ func TestConcatJSONArray(t *testing.T) {
 			assert.Equal(t, data.Expected, v)
 		})
 	}
+}
+
+type paginationTestTransport func(*http.Request) (*http.Response, error)
+
+func (f paginationTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestCallAPIPaginationPreservesJSONNumbers(t *testing.T) {
+	const (
+		firstPage  = `[{"counter":9007199254740993}]`
+		secondPage = `[{"counter":9223372036854775807}]`
+		cursor     = "next-page"
+		header     = "X-Soracom-Next-Key"
+		queryKey   = "last_evaluated_key"
+	)
+
+	calls := 0
+	ac := &apiClient{
+		endpoint: "http://example.invalid",
+		basePath: "/",
+		httpClient: &http.Client{
+			Transport: paginationTestTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				res := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+				}
+				switch calls {
+				case 1:
+					assert.Equal(t, "", req.URL.Query().Get(queryKey))
+					res.Header.Set(header, cursor)
+					res.Body = io.NopCloser(strings.NewReader(firstPage))
+				case 2:
+					assert.Equal(t, cursor, req.URL.Query().Get(queryKey))
+					res.Body = io.NopCloser(strings.NewReader(secondPage))
+				default:
+					t.Fatal("requested more than two pages")
+				}
+				return res, nil
+			}),
+		},
+	}
+
+	raw, err := ac.callAPI(&apiParams{
+		method:                            http.MethodGet,
+		path:                              "records",
+		query:                             make(url.Values),
+		noRetryOnError:                    true,
+		noVersionCheck:                    true,
+		doPagination:                      true,
+		paginationKeyHeaderInResponse:     header,
+		paginationRequestParameterInQuery: queryKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, 2, calls)
+
+	t.Run("JSON", func(t *testing.T) {
+		var out bytes.Buffer
+		if err := prettyPrintStringAsJSONToWriter(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		for _, number := range []string{"9007199254740993", "9223372036854775807"} {
+			if !strings.Contains(out.String(), number) {
+				t.Errorf("JSON output lost %s: %s", number, out.String())
+			}
+		}
+	})
+	t.Run("JSONL", func(t *testing.T) {
+		var out bytes.Buffer
+		if err := printStringAsJSONLToWriter(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		assert.Equal(t, "{\"counter\":9007199254740993}\n{\"counter\":9223372036854775807}\n", out.String())
+	})
 }
 
 func TestHideSecretHeaders(t *testing.T) {
